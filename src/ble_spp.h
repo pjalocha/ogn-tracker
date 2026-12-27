@@ -1,7 +1,7 @@
 
 #include "fifo.h"
 
-extern FIFO<char, 2048> BLE_SPP_TxFIFO;
+extern FIFO<char, 8192> BLE_SPP_TxFIFO;
 extern FIFO<char, 2048> BLE_SPP_RxFIFO;
 
 extern bool BLE_SPP_isConnected;

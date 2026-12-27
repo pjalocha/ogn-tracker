@@ -69,6 +69,10 @@ static const uint8_t SYNC_LDR [10] = { 0xB4, 0x2B, 0x00, 0x00, 0x00, 0x00, 0x18,
 
 uint32_t Radio_msLiveTime = 0;
 uint32_t Radio_msDeadTime = 0;
+static volatile bool Radio_PowerDownReady=false;
+
+bool Radio_IsPowerDownReady(void)
+{ return Radio_PowerDownReady; }
 
 uint32_t Radio_TxCount[8] = { 0, 0, 0, 0, 0, 0, 0, 0 } ; // transmitted packet counters
 uint32_t Radio_RxCount[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } ; // received packet counters
@@ -80,9 +84,9 @@ float   Radio_BkgRSSI = -105.0f;                       // [dBm] background noise
 const float Radio_BkgUpdate = 0.05f;                   // weight to update the background noise
 
 #ifdef TX_PA_GAIN
-const float Radio_TxPwrGain = TX_PA_GAIN;
+const int16_t Radio_TxPwrGain = TX_PA_GAIN;
 #else
-const float Radio_TxPwrGain = 0;                       // [dBm] gain of a PA or loss of the filter/cable
+const int16_t Radio_TxPwrGain = 0;                     // [dBm] gain of a PA or loss of the filter/cable
 #endif
 
 // =======================================================================================================
@@ -115,6 +119,33 @@ static void Radio_RXEN(bool ON=1) { }
 #define Radio_TCXO_Voltage 1.6
 #endif
 
+#if RADIOLIB_VERSION_MAJOR >= 8
+static RadioLibTCXOVoltage_t Radio_TCXOVoltageEnum(void)
+{
+  RadioLibTCXOVoltage_t Voltage=VoltageNone;
+  switch((int)(Radio_TCXO_Voltage*10+0.5f))
+  { case 0:  Voltage=VoltageNone; break;
+    case 16: Voltage=Voltage1V6; break;
+    case 17: Voltage=Voltage1V7; break;
+    case 18: Voltage=Voltage1V8; break;
+    case 22: Voltage=Voltage2V2; break;
+    case 24: Voltage=Voltage2V4; break;
+    case 27: Voltage=Voltage2V7; break;
+    case 30: Voltage=Voltage3V0; break;
+    case 33: Voltage=Voltage3V3; break;
+    default: Voltage=VoltageNone; break;
+  }
+  return Voltage;
+}
+#endif
+
+#if RADIOLIB_VERSION_MAJOR < 8
+static int Radio_SetTCXO(void)
+{
+  return Radio.setTCXO(Radio_TCXO_Voltage);
+}
+#endif
+
 static int Radio_SetRxBoostedGainMode(void)
 { int State=Radio.setRxBoostedGainMode(true);                          // 2mA more current but boosts sensitivity
   if(State) return State;
@@ -132,11 +163,11 @@ static int Radio_SetRxBoostedGainMode(void)
 // #define WITH_SX1276_AFC
 
 #ifdef WITH_RADIO_CACHE
-static float Radio_Cache_Freq = -1.0f;
-static float Radio_Cache_TxPower = -1000.0f;
-static float Radio_Cache_BitRate = -1.0f;
-static float Radio_Cache_FreqDev = -1.0f;
-static float Radio_Cache_RxBandwidth = -1.0f;
+static uint32_t Radio_Cache_Freq = 0;
+static int16_t Radio_Cache_TxPower = INT16_MIN;
+static uint32_t Radio_Cache_BitRate = 0;
+static uint32_t Radio_Cache_FreqDev = 0;
+static uint32_t Radio_Cache_RxBandwidth = 0;
 static uint16_t Radio_Cache_PreambleLength = 0xFFFF;
 static uint8_t Radio_Cache_DataShaping = 0xFF;
 static uint8_t Radio_Cache_SyncLen = 0xFF;
@@ -156,11 +187,11 @@ static uint8_t Radio_Cache_PacketLen = 0xFF;
 static void Radio_Cache_Clear(void)
 {
 #ifdef WITH_RADIO_CACHE
-  Radio_Cache_Freq = -1.0f;
-  Radio_Cache_TxPower = -1000.0f;
-  Radio_Cache_BitRate = -1.0f;
-  Radio_Cache_FreqDev = -1.0f;
-  Radio_Cache_RxBandwidth = -1.0f;
+  Radio_Cache_Freq = 0;
+  Radio_Cache_TxPower = INT16_MIN;
+  Radio_Cache_BitRate = 0;
+  Radio_Cache_FreqDev = 0;
+  Radio_Cache_RxBandwidth = 0;
   Radio_Cache_PreambleLength = 0xFFFF;
   Radio_Cache_DataShaping = 0xFF;
   Radio_Cache_SyncLen = 0xFF;
@@ -172,7 +203,7 @@ static void Radio_Cache_Clear(void)
 }
 
 #if defined(WITH_SX1276) && defined(WITH_SX1276_AFC)
-static int Radio_setupAFC(float Bandwidth)
+static int Radio_setupAFC(uint32_t Bandwidth)
 { int ErrState=0; int State=0;
   State=Radio.setAFC(false);
   if(State) ErrState=State;
@@ -183,7 +214,11 @@ static int Radio_setupAFC(float Bandwidth)
   // Every packet may have a different transmitter offset, so clear the AFC correction at each AFC start.
   State=Radio.mod->SPIsetRegValue(RADIOLIB_SX127X_REG_AFC_FEI, RADIOLIB_SX127X_AFC_AUTO_CLEAR_ON, 0, 0);
   if(State) ErrState=State;
-  State=Radio.setAFCBandwidth(Bandwidth);                           // [kHz]  auto-frequency-tune bandwidth
+#if RADIOLIB_VERSION_MAJOR >= 8
+  State=Radio.setAFCBandwidth(Bandwidth);                           // [Hz] auto-frequency-tune bandwidth
+#else
+  State=Radio.setAFCBandwidth(0.001f*Bandwidth);                     // [kHz] auto-frequency-tune bandwidth
+#endif
   if(State) ErrState=State;
   State=Radio.setAFCAGCTrigger(RADIOLIB_SX127X_RX_TRIGGER_PREAMBLE_DETECT);
   if(State) ErrState=State;
@@ -192,13 +227,17 @@ static int Radio_setupAFC(float Bandwidth)
   return ErrState; }
 #endif
 
-static int Radio_setFrequency(float Freq)                // set receive/transmit frequency
-{ Freq += (0.0000001f*Parameters.RFchipFreqCorr)*Freq;   // apply frequency correction
+static int Radio_setFrequency(uint32_t Freq)              // [Hz] set receive/transmit frequency
+{ Freq += (int64_t)Parameters.RFchipFreqCorr*Freq/10000000; // apply frequency correction
 #ifdef WITH_RADIO_CACHE
   if(Freq==Radio_Cache_Freq) return 0;
 #endif
   uint32_t msDead = millis();
+#if RADIOLIB_VERSION_MAJOR >= 8
   int State=Radio.setFrequency(Freq);
+#else
+  int State=Radio.setFrequency(1e-6f*Freq);
+#endif
   msDead = millis()-msDead; Radio_msDeadTime+=msDead;
   if(State) return State;
 #ifdef WITH_RADIO_CACHE
@@ -206,7 +245,7 @@ static int Radio_setFrequency(float Freq)                // set receive/transmit
 #endif
   return 0; }
 
-static int Radio_setOutputPower(float TxPower)         // set trannsmitter power
+static int Radio_setOutputPower(int16_t TxPower)        // [dBm] set transmitter power
 { TxPower-=Radio_TxPwrGain;
   if(TxPower<0) TxPower=0;
 #ifdef WITH_SX1276
@@ -219,7 +258,7 @@ static int Radio_setOutputPower(float TxPower)         // set trannsmitter power
   if(TxPower==Radio_Cache_TxPower) return 0;
 #endif
   uint32_t msDead = millis();
-  int State=Radio.setOutputPower(TxPower);
+  int State=Radio.setOutputPower((int8_t)TxPower);
   msDead = millis()-msDead; Radio_msDeadTime+=msDead;
   if(State) return State;
   msDead = millis();
@@ -243,36 +282,48 @@ static int Radio_setDataShaping(uint8_t Shaping)
 #endif
   return 0; }
 
-static int Radio_setBitRate(float BitRate)
+static int Radio_setBitRate(uint32_t BitRate)
 {
 #ifdef WITH_RADIO_CACHE
   if(BitRate==Radio_Cache_BitRate) return 0;
 #endif
+#if RADIOLIB_VERSION_MAJOR >= 8
   int State=Radio.setBitRate(BitRate);
+#else
+  int State=Radio.setBitRate(0.001f*BitRate);
+#endif
   if(State) return State;
 #ifdef WITH_RADIO_CACHE
   Radio_Cache_BitRate = BitRate;
 #endif
   return 0; }
 
-static int Radio_setFrequencyDeviation(float FreqDev)
+static int Radio_setFrequencyDeviation(uint32_t FreqDev)
 {
 #ifdef WITH_RADIO_CACHE
   if(FreqDev==Radio_Cache_FreqDev) return 0;
 #endif
+#if RADIOLIB_VERSION_MAJOR >= 8
   int State=Radio.setFrequencyDeviation(FreqDev);
+#else
+  int State=Radio.setFrequencyDeviation(0.001f*FreqDev);
+#endif
   if(State) return State;
 #ifdef WITH_RADIO_CACHE
   Radio_Cache_FreqDev = FreqDev;
 #endif
   return 0; }
 
-static int Radio_setRxBandwidth(float RxBandwidth)
+static int Radio_setRxBandwidth(uint32_t RxBandwidth)
 {
 #ifdef WITH_RADIO_CACHE
   if(RxBandwidth==Radio_Cache_RxBandwidth) return 0;
 #endif
+#if RADIOLIB_VERSION_MAJOR >= 8
   int State=Radio.setRxBandwidth(RxBandwidth);
+#else
+  int State=Radio.setRxBandwidth(0.001f*RxBandwidth);
+#endif
   if(State) return State;
 #ifdef WITH_RADIO_CACHE
   Radio_Cache_RxBandwidth = RxBandwidth;
@@ -428,23 +479,23 @@ static int Radio_ConfigManchFSK(uint8_t PktLen, bool RxMode, const uint8_t *SYNC
   if(State) ErrState=State;
   State=Radio_setDataShaping(RADIOLIB_SHAPING_0_5);                 // [BT]   FSK modulation shaping
   if(State) ErrState=State;
-  State=Radio_setBitRate(100.0);                                    // [kpbs] 100kbps bit rate but we transmit Manchester encoded thus effectively 50 kbps
+  State=Radio_setBitRate(100000);                                   // [bps] 100kbps, Manchester encoded on air at 50kbps
   if(State) ErrState=State;
-  State=Radio_setFrequencyDeviation(50.0);                          // [kHz]  +/-50kHz deviation
+  State=Radio_setFrequencyDeviation(50000);                         // [Hz] +/-50kHz deviation
   if(State) ErrState=State;
 #ifdef WITH_SX1262
-  State=Radio_setRxBandwidth(234.3); // 156.2, 187.2, *234.3, 312.0  // [kHz]  bandwidth - single side
+  State=Radio_setRxBandwidth(234300);                               // [Hz] single-side bandwidth
   if(State) ErrState=State;
 #endif
 #if defined(WITH_SX1276) && defined(WITH_SX1276_AFC)
   if(RxMode)
-  { State=Radio_setRxBandwidth(200.0);                                // [kHz]  bandwidth - single side
+  { State=Radio_setRxBandwidth(200000);                              // [Hz] bandwidth
     if(State) ErrState=State;
-    State=Radio_setupAFC(250.0);
+    State=Radio_setupAFC(250000);
     if(State) ErrState=State; }
 #elif defined(WITH_SX1276)
   if(RxMode)
-  { State=Radio_setRxBandwidth(200.0);                                // [kHz]  bandwidth - single side
+  { State=Radio_setRxBandwidth(200000);                              // [Hz] bandwidth
     if(State) ErrState=State; }
 #endif
 #ifdef WITH_SX1262
@@ -556,15 +607,15 @@ static int Radio_ConfigLDR(uint8_t PktLen=PAW_Packet::Size+7, bool RxMode=0, con
   if(State) ErrState=State;
   State=Radio_setDataShaping(RADIOLIB_SHAPING_1_0);                 // [BT]   FSK modulation shaping
   if(State) ErrState=State;
-  State=Radio_setBitRate(38.4);                                     // [kpbs] 38.4kbps bit rate
+  State=Radio_setBitRate(38400);                                    // [bps] 38.4kbps bit rate
   if(State) ErrState=State;
-  State=Radio_setFrequencyDeviation(12.5);                          // [kHz]  +/-12.5kHz deviation
+  State=Radio_setFrequencyDeviation(12500);                         // [Hz] +/-12.5kHz deviation
   if(State) ErrState=State;
-  State=Radio_setRxBandwidth(58.6); ///  46.9, 58.6, 78.2, 93.8     // [kHz]  50kHz bandwidth
+  State=Radio_setRxBandwidth(58600);                                // [Hz] 58.6kHz bandwidth
   if(State) ErrState=State;
 #if defined(WITH_SX1276) && defined(WITH_SX1276_AFC)
   if(RxMode)
-  { State=Radio_setupAFC(58.6);
+  { State=Radio_setupAFC(58600);
     if(State) ErrState=State; }
 #endif
   State=Radio_setPreambleLength(RxMode?16:40);                      // [bits] very long preamble for Pilot-Aware
@@ -635,23 +686,23 @@ static int Radio_ConfigHDR(uint8_t PktLen, bool RxMode, const uint8_t *SYNC, uin
   if(State) ErrState=State;
   State=Radio_setDataShaping(RADIOLIB_SHAPING_0_5);                 // [BT]   FSK modulation shaping
   if(State) ErrState=State;
-  State=Radio_setBitRate(200.0);                                    // [kpbs] 100kbps bit rate but we transmit Manchester encoded thu$
+  State=Radio_setBitRate(200000);                                   // [bps] 100kbps Manchester encoded to 200kbps
   if(State) ErrState=State;
-  State=Radio_setFrequencyDeviation(50.0);                          // [kHz]  +/-50kHz deviation
+  State=Radio_setFrequencyDeviation(50000);                         // [Hz] +/-50kHz deviation
   if(State) ErrState=State;
 #ifdef WITH_SX1262
-  State=Radio_setRxBandwidth(312.0); // 156.2, 187.2, *234.3, 312.0  // [kHz]  bandwidth - single side
+  State=Radio_setRxBandwidth(312000);                               // [Hz] bandwidth
   if(State) ErrState=State;
 #endif
 #if defined(WITH_SX1276) && defined(WITH_SX1276_AFC)
   if(RxMode)
-  { State=Radio_setRxBandwidth(250.0);                                // [kHz]  bandwidth - single side
+  { State=Radio_setRxBandwidth(250000);                             // [Hz] bandwidth
     if(State) ErrState=State;
-    State=Radio_setupAFC(250.0);
+    State=Radio_setupAFC(250000);
     if(State) ErrState=State; }
 #elif defined(WITH_SX1276)
   if(RxMode)
-  { State=Radio_setRxBandwidth(250.0);                               // [kHz]  bandwidth - single side
+  { State=Radio_setRxBandwidth(250000);                             // [Hz] bandwidth
     if(State) ErrState=State; }
 #endif
 #ifdef WITH_SX1262
@@ -740,7 +791,7 @@ static int Radio_Receive(uint8_t PktLen, uint8_t SysID, uint8_t Channel, TimeSyn
   RxPkt->Manchester = Manch;
   RxPkt->Channel = Channel;                                              // Radio channel
 #ifdef DEBUG_RX
-  if( SysID==Radio_SysID_LDR && xSemaphoreTake(CONS_Mutex, 20))
+  if( /* SysID==Radio_SysID_LDR && */ xSemaphoreTake(CONS_Mutex, 20))
   { Serial.printf("RadioRx: Sys:%02X [%02d%c]/%d #%d %+6.1fdBm ",
        SysID, PktLen, Manch?'m':'_', RxLen, Channel, -0.5*RxPkt->RSSI);
     for(uint8_t Idx=0; Idx<RxPkt->Bytes; Idx++)
@@ -813,7 +864,7 @@ static void Radio_TxSysID(uint8_t SysID, const uint8_t *Packet, uint8_t PktLen)
 }
 
 // TX/RX slot for a Manchester-encoded protocol
-static int Radio_Slot(uint8_t TxChannel, float TxPower, uint32_t msTimeLen, const uint8_t *TxPacket, uint8_t TxSysID,
+static int Radio_Slot(uint8_t TxChannel, int16_t TxPower, uint32_t msTimeLen, const uint8_t *TxPacket, uint8_t TxSysID,
                       uint8_t RxChannel, uint8_t RxSysID, TimeSync &TimeRef)
 { // Serial.printf("Radio_Slot(#%d, %1.0fdBm, %dms, , %d, #%d, %d, )\n", TxChannel, TxPower, msTimeLen, TxSysID, RxChannel, RxSysID);
   uint8_t TxPktLen;
@@ -826,14 +877,14 @@ static int Radio_Slot(uint8_t TxChannel, float TxPower, uint32_t msTimeLen, cons
   if(TxSyncLen<=0 || RxSyncLen<=0) return 0;
   if(RxSysID==Radio_SysID_LDR) RxPktLen+=7;                         // a hack !
   bool SameChan = TxChannel==RxChannel;                             // same frequency channel
-  float TxFreq = 1e-6*Radio_FreqPlan.getChanFrequency(TxChannel);   // Frequency for transmission
-  float RxFreq = 1e-6*Radio_FreqPlan.getChanFrequency(RxChannel);   // Frequency for reception
+  uint32_t TxFreq = Radio_FreqPlan.getChanFrequency(TxChannel);     // [Hz] frequency for transmission
+  uint32_t RxFreq = Radio_FreqPlan.getChanFrequency(RxChannel);     // [Hz] frequency for reception
 #ifdef DEBUG_SLOT                                                   // print every slot for scheduling checks
   if(xSemaphoreTake(CONS_Mutex, 20))
   { Serial.printf("Radio_Slot: %dms, %s, Tx:%s:%d:%5.1fMHz:%1.0fdBm, Rx:%s:%d:%5.1fMHz\n",
               msTimeLen, TxPacket?"RX/TX":"RX/--",
-              FSK_RxPacket::SysName(TxSysID), TxPktLen, TxFreq, TxPower,
-              FSK_RxPacket::SysName(RxSysID), RxPktLen, RxFreq);
+              FSK_RxPacket::SysName(TxSysID), TxPktLen, 1e-6f*TxFreq, TxPower,
+              FSK_RxPacket::SysName(RxSysID), RxPktLen, 1e-6f*RxFreq);
     xSemaphoreGive(CONS_Mutex); }
 #endif
   int PktCount=0;
@@ -897,7 +948,7 @@ static int Radio_Slot(uint8_t TxChannel, float TxPower, uint32_t msTimeLen, cons
 // =======================================================================================================
 
 // setup Radio for FANET or MESHT
-static void Radio_ConfigLoRa(float BW, uint8_t SF, uint8_t PreambleLen, uint8_t Sync, uint8_t CRa)
+static void Radio_ConfigLoRa(uint32_t BW, uint8_t SF, uint8_t PreambleLen, uint8_t Sync, uint8_t CRa)
 { uint32_t msDead=millis();
   // first switch to LoRa mode
 #ifdef WITH_SX1262
@@ -917,7 +968,12 @@ static void Radio_ConfigLoRa(float BW, uint8_t SF, uint8_t PreambleLen, uint8_t 
   { int State=Radio.setActiveModem(RADIOLIB_SX127X_LORA);
     if(State==0) Radio_Cache_Clear(); }
 #endif
-  Radio.setBandwidth(BW);                // it turns out all this setup must be done again for SX1262, otherwise it does not work
+#if RADIOLIB_VERSION_MAJOR >= 8
+  Radio.setBandwidth(BW);
+#else
+  Radio.setBandwidth(0.001f*BW);
+#endif
+                                           // repeat setup for SX1262 or the LoRa config may not take effect
   Radio.setSpreadingFactor(SF);
   Radio.setCodingRate(4+CRa);
   Radio.invertIQ(false);
@@ -937,7 +993,7 @@ static void Radio_ConfigLoRa(float BW, uint8_t SF, uint8_t PreambleLen, uint8_t 
 }
 
 #ifdef WITH_MESHT
-static void Radio_ConfigMESHT(uint8_t CRa=1) { Radio_ConfigLoRa(250.0f, 7, 16, 0x2B, CRa); } // 8 preamble symbols, SYNC=0x2B
+static void Radio_ConfigMESHT(uint8_t CRa=1) { Radio_ConfigLoRa(250000, 7, 16, 0x2B, CRa); } // 8 preamble symbols, SYNC=0x2B
 
 static void Radio_TxMESHT(MESHT_Packet &Packet)           // transmit a MESHT packet
 { Radio_RXEN(0);
@@ -1006,7 +1062,7 @@ static void Radio_TxFANET(FANET_Packet &Packet)                    // transmit a
   msDead = millis()-msDead; Radio_msDeadTime+=msDead;
   LED_OGN_TX(20); }
 
-static void Radio_ConfigFANET(float BW=250.0f, uint8_t CRa=1) { Radio_ConfigLoRa(BW, 7, 5, 0xF1, CRa); } // 5 preamble symbols, SYNC=0xF1
+static void Radio_ConfigFANET(uint32_t BW=250000, uint8_t CRa=1) { Radio_ConfigLoRa(BW, 7, 5, 0xF1, CRa); } // 5 preamble symbols, SYNC=0xF1
 
 /*
 static void Radio_ConfigFANET(uint8_t CRa=4)                       // setup Radio for FANET
@@ -1041,7 +1097,7 @@ static void Radio_ConfigFANET(uint8_t CRa=4)                       // setup Radi
 */
 
 // reception slot with a possible transmission if TxPacket != NULL
-static int Radio_FANETslot(float BW, float Freq, float TxPower, uint32_t msTimeLen, FANET_Packet *TxPacket, TimeSync &TimeRef)
+static int Radio_FANETslot(uint32_t BW, uint32_t Freq, int16_t TxPower, uint32_t msTimeLen, FANET_Packet *TxPacket, TimeSync &TimeRef)
 { // Serial.printf("FANETslot: %6.3fMHz %dms %c\n", 1e-6*Freq, msTimeLen, TxPacket?'T':'r');
   uint32_t msStart = millis();                       // [ms]
   Radio.standby();
@@ -1083,7 +1139,13 @@ LoRaWANnode WANdev;
 static QueueHandle_t WAN_RegisterQueue=0;
 static volatile bool WAN_Ready=false;
 static volatile bool WAN_HasAppKey=false;
-static volatile uint8_t WAN_RegisterStatus=0; // 0 idle, 1 pending, 2 saved, 3 save error
+static volatile uint8_t WAN_RegisterStatus=0;        // 0 idle, 1 pending, 2 saved, 3 save error
+static uint8_t  WAN_RxPacket[LoRaWANnode::MaxPacketSize];
+static uint32_t WAN_RespTick=0;                      // [ms] expected response time
+static uint8_t  WAN_RxWindow=0;                      // 0:none, 1:RX1, 2:RX2
+static uint32_t WAN_LastTxTime=0;                    // [ms]
+static bool     WAN_Retry=false;                     // retry after a busy LoRa channel
+static uint8_t  WAN_SF=7;                            // selected uplink spreading factor, retained for RX1
 
 bool Radio_LoRaWANInit(void)
 { if(WAN_RegisterQueue) return true;
@@ -1133,17 +1195,19 @@ static uint32_t Radio_TxLoRaWAN(uint8_t *Packet, uint8_t PktLen)
   return Done;
 }
 
-static const uint32_t LoRaWAN_DownlinkLateGraceMs=50; // [ms] tolerate downlink preamble starting this late after the scheduled window
+static const uint32_t LoRaWAN_DownlinkLateGraceMs = 50; // [ms] tolerate downlink preamble starting this late after the scheduled window
+static const int32_t LoRaWAN_RxPrepareMs          = 80; // [ms] allow the radio mode switch and RF slot to finish
 
-static uint32_t Radio_LoRaWANHeaderDetectMs(uint8_t SF, float BW)
-{ uint32_t BW_kHz=(uint32_t)(BW+0.5f);
-  if(!BW_kHz || SF>12) return 0;
-  uint32_t SymbolUs=(((1UL<<SF)*1000UL)+BW_kHz-1)/BW_kHz;
-  return (22UL*SymbolUs+999)/1000; } // preamble, sync, and explicit header, with a small symbol margin
+static uint32_t Radio_LoRaWANHeaderDetectMs(uint8_t SF, uint32_t BW) // [ms] expected time to detect LoRa header
+{ if(!BW || SF>12) return 0;
+  uint32_t SymbolUs=(uint32_t)((((uint64_t)1<<SF)*1000000ULL+BW-1)/BW); // [usec]
+  return (22UL*SymbolUs+999)/1000; } // [ms] preamble, sync, and explicit header, with a small symbol margin
 
-static int Radio_RxLoRaWAN(uint8_t *Packet, uint8_t MaxPktLen, uint32_t msTimeLen, uint32_t msHeaderDeadline, float *RSSI=0, float *SNR=0, float *FreqOfs=0)
+static int Radio_RxLoRaWAN(uint8_t *Packet, uint8_t MaxPktLen, uint32_t msTimeLen, uint32_t msHeaderDeadline, float *RSSI=0, float *SNR=0, int32_t *FreqOfs=0)
 { uint32_t msStart=millis();
-  // Serial.printf("RxLoRaWAN(%dms)\n", msTimeLen);
+#ifdef WITH_LORAWAN_DEBUG
+  Serial.printf("RxLoRaWAN( , [%d], %u, %u) T:%u [ms]\n", MaxPktLen, msTimeLen, msHeaderDeadline, msStart);
+#endif
   int32_t HeaderLeft=(int32_t)(msHeaderDeadline-msStart);
   uint32_t msHeaderLen=HeaderLeft>0 ? (uint32_t)HeaderLeft : 0;
   if(msHeaderLen>msTimeLen) msHeaderLen=msTimeLen;
@@ -1153,7 +1217,7 @@ static int Radio_RxLoRaWAN(uint8_t *Packet, uint8_t MaxPktLen, uint32_t msTimeLe
   bool PacketReady=false;
 #ifdef WITH_LORAWAN_DEBUG
   Radio_LoRaWANDebugTime("RX_START", msStart);
-  printf("LoRaWAN RX start=%lu max=%lu startResult=%d irqPin=%d flags=0x%08lx RSSI=%.1f\n",
+  printf("LoRaWAN RX start:%lu max:%lu startResult:%d irqPin:%d flags:0x%08lx RSSI:%.1f\n",
          (unsigned long)msStart, (unsigned long)msTimeLen, RxState, Radio_IRQ(),
          (unsigned long)Radio.getIrqFlags(), Radio.getRSSI(false));
 #endif
@@ -1167,7 +1231,7 @@ static int Radio_RxLoRaWAN(uint8_t *Packet, uint8_t MaxPktLen, uint32_t msTimeLe
     { HeaderValid=true;
 #ifdef WITH_LORAWAN_DEBUG
       Radio_LoRaWANDebugTime("RX_HEADER", Now);
-      printf("LoRaWAN RX header valid t=%lu elapsed=%lu flags=0x%08lx\n",
+      printf("LoRaWAN RX header valid T:%lu elapsed:%lu flags:0x%08lx\n",
              (unsigned long)Now, (unsigned long)msTime,
              (unsigned long)Radio.getIrqFlags());
 #endif
@@ -1183,7 +1247,7 @@ static int Radio_RxLoRaWAN(uint8_t *Packet, uint8_t MaxPktLen, uint32_t msTimeLe
     float LiveRSSI=Radio.getRSSI(false);
     uint32_t ExitTick=millis();
     Radio_LoRaWANDebugTime("RX_EXIT", ExitTick);
-    printf("LoRaWAN RX exit header=%u done=%u hdrErr=%u crcErr=%u timeout=%u flags=0x%08lx irqPin=%d RSSI=%.1f elapsed=%lu\n",
+    printf("LoRaWAN RX exit header:%u done:%u hdrErr:%u crcErr:%u timeout:%u flags:0x%08lx irqPin:%d RSSI:%.1f elapsed:%lu\n",
            HeaderValid, Radio.checkIrq(RADIOLIB_IRQ_RX_DONE)>0,
            Radio.checkIrq(RADIOLIB_IRQ_HEADER_ERR)>0,
            Radio.checkIrq(RADIOLIB_IRQ_CRC_ERR)>0,
@@ -1195,10 +1259,11 @@ static int Radio_RxLoRaWAN(uint8_t *Packet, uint8_t MaxPktLen, uint32_t msTimeLe
     Radio_RXEN(0);
     Radio_msLiveTime += millis()-msStart;
 #ifdef WITH_LORAWAN_DEBUG
-    printf("LoRaWAN RX timeout%s t=%lu\n", HeaderValid ? " after valid header" : " before valid header", (unsigned long)millis());
+    printf("LoRaWAN RX timeout %s T:%lu\n",
+        HeaderValid ? "after header" : "before any header", (unsigned long)millis());
 #endif
-    return 0;
-  }
+    return 0; }     // return when no valid packet received
+
   int PktLen    = Radio.getPacketLength();          // [bytes]
   // Serial.printf("RxLoRaWAN: [%d]\n", PktLen);
   if(PktLen<=0 || PktLen>MaxPktLen)
@@ -1206,8 +1271,8 @@ static int Radio_RxLoRaWAN(uint8_t *Packet, uint8_t MaxPktLen, uint32_t msTimeLe
     Radio_RXEN(0);
     Radio_msLiveTime += millis()-msStart;
     return 0; }
-  if(RSSI)    *RSSI    = Radio.getRSSI();           // [dBm]
-  if(SNR)     *SNR     = Radio.getSNR();            // [dB]
+  if(RSSI) *RSSI = Radio.getRSSI();           // [dBm]
+  if(SNR)  *SNR  = Radio.getSNR();            // [dB]
   if(FreqOfs) *FreqOfs = Radio.getFrequencyError(); // [Hz]
   Radio.readData(Packet, PktLen);
   Radio.standby();
@@ -1217,9 +1282,10 @@ static int Radio_RxLoRaWAN(uint8_t *Packet, uint8_t MaxPktLen, uint32_t msTimeLe
   printf("LoRaWAN RX packet len=%d t=%lu RSSI=%.1f SNR=%.1f\n",
          PktLen, (unsigned long)millis(), RSSI ? *RSSI : 0.0f, SNR ? *SNR : 0.0f);
 #endif
-  return PktLen; }
+  return PktLen; } // return packet size when valid packet received
 
-static void Radio_ConfigLoRaWAN(uint8_t Chan, bool TX, float TxPower, uint8_t CRa=1, uint8_t SF=7, float BW=125.0f, float Freq=0.0f)
+static void Radio_ConfigLoRaWAN(uint8_t Chan, bool TX, int16_t TxPower,
+                                uint8_t CRa, uint8_t SF, uint32_t BW, uint32_t Freq=0)
 { uint32_t msDead = millis();
 #ifdef WITH_SX1262
   if(Radio.getPacketType()!=RADIOLIB_SX126X_PACKET_TYPE_LORA)
@@ -1237,7 +1303,11 @@ static void Radio_ConfigLoRaWAN(uint8_t Chan, bool TX, float TxPower, uint8_t CR
     if(State==0) Radio_Cache_Clear(); }
 #endif
   Radio.explicitHeader();
+#if RADIOLIB_VERSION_MAJOR >= 8
   Radio.setBandwidth(BW);
+#else
+  Radio.setBandwidth(0.001f*BW);
+#endif
   Radio.setSpreadingFactor(SF);
   Radio.setCodingRate(4+CRa);
   Radio.invertIQ(!TX);                         // uplink without I/Q inversion, downlink with inversion
@@ -1253,10 +1323,199 @@ static void Radio_ConfigLoRaWAN(uint8_t Chan, bool TX, float TxPower, uint8_t CR
 
   msDead=millis()-msDead; Radio_msDeadTime+=msDead;
 
-  const float BaseFreq = 867.1;                //
-  const float ChanStep =   0.2;
-  Radio_setFrequency(Freq>0.0f ? Freq : BaseFreq+ChanStep*Chan); // set channel or fixed RX2 frequency
+  const uint32_t BaseFreq = 867100000;         // [Hz]
+  const uint32_t ChanStep =    200000;         // [Hz]
+  Radio_setFrequency(Freq ? Freq : BaseFreq+ChanStep*Chan); // set channel or fixed RX2 frequency
   if(TX) Radio_setOutputPower(TxPower); }
+
+// Decide whether an uplink fits in this slot and schedule an approaching receive window.
+static bool Radio_LoRaWANSchedule(uint32_t SysTime, uint32_t msTime,
+                                 uint32_t &SlotLen, bool &WANnearRx, bool HasOgnPacket)
+{ XorShift64(Random.Word);
+  uint32_t TxAge=SysTime-WAN_LastTxTime;                    // [ms]
+  uint32_t TxAgeLimit=200000;                               // [ms] less frequent TTN position while on the ground
+  bool InFlight = Flight.inFlight();
+  if(InFlight) TxAgeLimit = LookOut_AlarmLevel==0 ? 20000:50000; // [ms] more frequent TTN positions while in flight
+  TxAgeLimit+=Random.Word%19999;                            // [ms] randomize by 0..20sec
+  bool WANtx=0;
+  if((WAN_Retry || TxAge>TxAgeLimit) && WANdev.Enable && Parameters.TxWAN && Radio_FreqPlan.Plan<=1)
+  { if(WANdev.State==0 || (WANdev.State==2 && HasOgnPacket)) WANtx=1; }
+  if(WANtx)         // if decision to transmit then stop the time slot a bit earlier
+  { WAN_SF=9; if(InFlight) WAN_SF=7;
+    if(WAN_SF==7)
+    { if(SlotLen>150) SlotLen-=100;
+                 else WANtx=false; }
+    if(WAN_SF==9)
+    { if(SlotLen>300) SlotLen-=250;
+                 else WANtx=false; }
+  }
+  else if((WANdev.State==1 || WANdev.State==3) && WAN_RxWindow)  // if waiting for a reply
+  { int32_t RespLeft=(int32_t)(WAN_RespTick-(uint32_t)millis()); // and the reply time getting close
+    if(RespLeft<1000)                                            //
+    { int32_t UntilPrepare = RespLeft-LoRaWAN_RxPrepareMs;       // [ms]
+      if(UntilPrepare<=0)
+      { SlotLen=20; WANnearRx=1; }                          // short FSK slot, then enter the WAN receive window
+      else
+      { SlotLen=(uint32_t)UntilPrepare;
+        if(SlotLen<100) WANnearRx=1; }
+#ifdef WITH_LORAWAN_DEBUG
+      printf("LoRaWAN RX%u schedule T:%lu due:%lu left:%ld slot:%lu prepare:%ld [ms]\n",
+             WAN_RxWindow, (unsigned long)millis(), (unsigned long)WAN_RespTick,
+             (long)RespLeft, (unsigned long)SlotLen, (long)LoRaWAN_RxPrepareMs);
+#endif
+    }
+  }
+  return WANtx; }  // return the decision to transmit a packet
+
+static void Radio_LoRaWANService(bool WANtx, const OGN_Packet *OGN)
+{ bool WAN_SaveNeeded=0;
+  if(WANtx)                                                 // if the Service was called for transmission
+  { XorShift64(Random.Word);                                // random
+    if(WANdev.State==0)                                     // if not-joined state
+      WANdev.Chan=5+(Random.RX%3);                          // EU868 OTAA joins use default channels 868.1/868.3/868.5 MHz
+    else WANdev.Chan=Random.RX&7;                           // after joining, use TTN's full 867.1-868.5 MHz channel set
+    uint8_t CRa=1;                                          // LoRaWAN requires coding rate 4/5
+#ifdef WITH_LORAWAN_DEBUG
+    printf("LoRaWAN TX setup chan:%u freq:%lu SF:%u BW=125 CR=4/5\n",
+           WANdev.Chan, WAN_SF, (unsigned long)(867100000+200000*WANdev.Chan));
+#endif
+    Radio_ConfigLoRaWAN(WANdev.Chan, 1, Parameters.TxPower, CRa, WAN_SF, 125000); // setup for LoRaWAN for transmission
+    bool Busy=Radio.scanChannel()==RADIOLIB_LORA_DETECTED; // LoRa listen-before-talk
+    if(Busy)
+    { WAN_Retry=true; }
+    else
+    { WAN_Retry=false;
+      int RespDelay=0;
+      int TxPktLen=0;
+      uint32_t WAN_TxDone=0;
+      if(WANdev.State==0)                                     // if not joined yet
+      { uint8_t *TxPacket; TxPktLen=WANdev.getJoinRequest(&TxPacket); // produce Join-Request packet
+#ifdef WITH_LORAWAN_DEBUG
+        printf("LoRaWAN join: TX request len=%d t=%lu\n", TxPktLen, (unsigned long)millis());
+#endif
+        WAN_TxDone=Radio_TxLoRaWAN(TxPacket, TxPktLen); WANdev.TxCount++;
+        WAN_LastTxTime=millis();
+#ifdef WITH_LORAWAN_DEBUG
+        printf("LoRaWAN join: TX complete t=%lu\n", (unsigned long)WAN_TxDone);
+#endif
+        WANdev.WriteToNVS();                                 // persist DevNonce before the next possible reboot
+        RespDelay=5000;                                       // transmit join-request packet
+      }
+      else if(WANdev.State==2)                                // if joined the network
+      { // const uint8_t *PktData=0;                             // data to be transmitted
+        //      if(OgnPacket1) PktData=OgnPacket1->Byte();
+        // else if(OgnPacket2) PktData=OgnPacket2->Byte();
+        // if(PktData)
+        // { OGN1_Packet *OGN=(OGN1_Packet *)PktData; if(!OGN->Header.Encrypted) OGN->Dewhiten();
+        if(OGN)                                              // if an OGN packet is provided
+        { const uint8_t *PktData = OGN->Byte();
+          uint8_t *TxPacket;
+          bool Short=!OGN->Header.NonPos && !OGN->Header.Encrypted // decide if send a short (without header) or long format
+                   && OGN->Header.AddrType==3 && OGN->Header.Address==(uint32_t)(getUniqueAddress()&0x00FFFFFF);
+          bool ReqAck = Random.RX%17==0;
+          if(Short)
+          { TxPktLen=WANdev.getDataPacket(&TxPacket, PktData+4, 16, 1, ReqAck); }
+          else
+          { TxPktLen=WANdev.getDataPacket(&TxPacket, PktData, 20, 1, ReqAck); }
+          WAN_TxDone = Radio_TxLoRaWAN(TxPacket, TxPktLen);  WANdev.TxCount++; // transmit the packet
+          WAN_LastTxTime=millis();
+          WANdev.WriteToNVS();                               // persist the uplink frame counter
+          RespDelay=WANdev.getRxDelaySeconds()*1000;         // [ms]
+        }
+      }
+      if(RespDelay)
+      { uint32_t Time = WAN_TxDone ? WAN_TxDone : millis();
+        WAN_RespTick=Time+RespDelay;
+        WAN_RxWindow=1;
+#ifdef WITH_LORAWAN_DEBUG
+        printf("LoRaWAN TxDone:%lu RX1 scheduled:%lu due:%lu delay:%d [ms]\n",
+               (unsigned long)WAN_TxDone, (unsigned long)Time, (unsigned long)WAN_RespTick, RespDelay);
+#endif
+      }
+    }
+  }
+
+  bool WANrx=0;
+  bool WANmissed=0;
+  uint32_t Time=millis();
+  int32_t RespLeft=(int32_t)(WAN_RespTick-Time);             // [ms] time left till the expected gateway response
+  if((WANdev.State==1 || WANdev.State==3) && WAN_RxWindow)   // if wait-for-response state
+  { if(RespLeft<=LoRaWAN_RxPrepareMs && RespLeft>=-100) WANrx=1;
+    else if(RespLeft < -100) WANmissed=1; }
+  if(WANrx)
+  { uint8_t SF=WAN_SF;
+    uint32_t BW=125000;
+    uint32_t Freq=0;
+    if(WAN_RxWindow==1)                                      // RX1 follows the uplink channel and DR offset
+    { if(WANdev.State==1) SF=WAN_SF;                         // join-accept RX1 uses the join-request data rate
+      else
+      { uint8_t Offset=(WANdev.DLsetting>>4)&0x07;
+        SF = WAN_SF+Offset; if(SF>12) SF=12; }
+    }
+    else                                                   // 2nd Rx-Window on 869.525MHz
+    { SF=9; Freq=869525000; }                              // [Hz] TTN EU_863_870_TTN RX2: DR3/SF9
+    uint32_t ConfigStart=millis();
+    Radio_ConfigLoRaWAN(WANdev.Chan, 0, Parameters.TxPower, 1, SF, BW, Freq);  // LoRaWAN for reception
+    uint32_t ConfigMs=millis()-ConfigStart;
+    Time=millis();
+    RespLeft=(int32_t)(WAN_RespTick-Time);
+    int32_t msMaxTime=RespLeft+260;           // [ms] max. time to wait to receive a gateway reply
+    if(msMaxTime<220) msMaxTime=220;
+#ifdef WITH_LORAWAN_DEBUG
+    printf("LoRaWAN RX%u open T:%lu due:%lu delta:%ld setup:%lu SF%u BW%lu Freq:%.3f max:%ld [ms]\n",
+           WAN_RxWindow, (unsigned long)Time, (unsigned long)WAN_RespTick,
+           (long)RespLeft, (unsigned long)ConfigMs, SF, (unsigned long)BW/1000,
+           1e-6*(Freq ? Freq : 867100000+200000*WANdev.Chan),
+           (long)msMaxTime);
+#endif
+    float RSSI=0; float SNR=0; int32_t FreqOfs=0;
+    const uint32_t HeaderDeadline=WAN_RespTick+LoRaWAN_DownlinkLateGraceMs+Radio_LoRaWANHeaderDetectMs(SF, BW);
+    int RxLen=Radio_RxLoRaWAN(WAN_RxPacket, sizeof(WAN_RxPacket), msMaxTime, HeaderDeadline, &RSSI, &SNR, &FreqOfs);
+#ifdef WITH_LORAWAN_DEBUG
+    printf("LoRaWAN RX%u Packet[%d] T:%lu [ms] %3.1fdBm, %3.1fdB, FreqOfs:%+d\n",
+           WAN_RxWindow, RxLen, (unsigned long)millis(), RSSI, SNR, FreqOfs);
+#endif
+    bool WANaccepted=0;
+    if(RxLen>0)
+    { if(WANdev.State==1)
+      {
+#ifdef WITH_LORAWAN_DEBUG
+        printf("LoRaWAN join: processing RX len=%d t=%lu\n", RxLen, (unsigned long)millis());
+#endif
+        int JoinResult=WANdev.procJoinAccept(WAN_RxPacket, RxLen);
+#ifdef WITH_LORAWAN_DEBUG
+        printf("LoRaWAN join: processing returned %d state=%u t=%lu\n", JoinResult, WANdev.State, (unsigned long)millis());
+#endif
+        WANaccepted=(JoinResult==0);
+      }
+      else if(WANdev.State==3) { WANdev.procRxData(WAN_RxPacket, RxLen); WANaccepted=(WANdev.State==2); }
+      if(WANaccepted)
+      { WANdev.RxCount++;
+        WANdev.RxRSSI=(int8_t)RSSI;
+        WANdev.RxSNR=(int8_t)(SNR*4);
+        WANdev.LastRx=TimeSync_Time(); } }
+    if(WANaccepted)
+    { WAN_RxWindow=0;
+      WANdev.RxSilent=0;
+      WAN_SaveNeeded=1; }
+    else if(WAN_RxWindow==1)                                 // no valid RX1: try RX2 one second later
+    { WAN_RxWindow=2;
+      WAN_RespTick+=1000; }
+    else WANmissed=1;                                         // no valid response in either window
+  }
+  if(WANmissed && WAN_RxWindow==1)                           // if RX1 could not be used, still honor RX2
+  { WANmissed=0;
+    WAN_RxWindow=2;
+    WAN_RespTick+=1000; }
+  if(WANmissed)
+  { WAN_RxWindow=0;
+    WANdev.State--;                                           // return to joined or unjoined state for next uplink
+    if(WANdev.State==2 && WANdev.TxConfirm)                   // only count a missed confirmed data probe, not join attempts or unconfirmed uplinks
+    { WANdev.RxSilent++;
+      if(WANdev.RxSilent>=60) WANdev.Disconnect(); } }
+  if(WANmissed) WAN_SaveNeeded=1;
+  if(WAN_SaveNeeded) WANdev.WriteToNVS();                     // store changed WAN RX state in flash
+}
 
 #endif
 
@@ -1365,7 +1624,18 @@ void Radio_Task(void *Parms)
 #endif
 
 #ifdef WITH_SX1276
+#if RADIOLIB_VERSION_MAJOR >= 8
+  ConfigFSK_t RadioConfig = {};
+  RadioConfig.frequency=868200000;
+  RadioConfig.bitRate=100000;
+  RadioConfig.frequencyDeviation=50000;
+  RadioConfig.receiverBandwidth=234300;
+  RadioConfig.power=14;
+  RadioConfig.preambleLength=8;
+  int State=Radio.beginFSK(RadioConfig);
+#else
   int State = Radio.beginFSK(868.2,          100.0,           50.0,        234.3,           14,              8);
+#endif
   if(State==0) Radio_Cache_Clear();
   Radio_ChipVersion = Radio.getChipVersion();
   if(State==RADIOLIB_ERR_NONE && Radio_ChipVersion==0x12) HardwareStatus.Radio=1;
@@ -1373,15 +1643,29 @@ void Radio_Task(void *Parms)
   Radio_ChipTemperature = Radio.getTempRaw()+Parameters.RFchipTempCorr;
 #endif
 #ifdef WITH_SX1262
+#if RADIOLIB_VERSION_MAJOR >= 8
+  Radio.tcxoVoltage=Radio_TCXOVoltageEnum();
+  Radio.useRegulatorLDO=false;
+  ConfigFSK_t RadioConfig = {};
+  RadioConfig.frequency=868200000;
+  RadioConfig.bitRate=100000;
+  RadioConfig.frequencyDeviation=50000;
+  RadioConfig.receiverBandwidth=234300;
+  RadioConfig.power=0;
+  RadioConfig.preambleLength=8;
+  int State=Radio.beginFSK(RadioConfig);
+#else
+  // RadioLib 7 legacy arguments use MHz, kbps and kHz units.
   int State = Radio.beginFSK(868.2,          100.0,           50.0,        234.3,            0,              8,           Radio_TCXO_Voltage, 0);
+#endif
   if(State==0) Radio_Cache_Clear();
-  //                     Freq[MHz], Bit-rate[kbps], Freq.dev.[kHz], RxBand.[kHz], TxPower[dBm], preamble[bits], TXCO volt.[V], use LDO[bool]
   // Serial.printf("Radio.begin() => %d\n", State);
   if(State==RADIOLIB_ERR_NONE) HardwareStatus.Radio=1;
                           // else LED_OGN_Red();
-  State = Radio.setFrequency(1e-6*Radio_FreqPlan.BaseFreq, 1); // calibrate
-  if(State==0) Radio_Cache_Clear();
-  Radio.setTCXO(Radio_TCXO_Voltage);
+  Radio_setFrequency(Radio_FreqPlan.BaseFreq);
+#if RADIOLIB_VERSION_MAJOR < 8
+  Radio_SetTCXO();
+#endif
 #ifdef Radio_PinRXEN                  // Wio-Tracker needs to control TX/RX switch explicitely
   pinMode(Radio_PinRXEN, OUTPUT);
   Radio_RXEN(1);
@@ -1439,11 +1723,11 @@ void Radio_Task(void *Parms)
     uint32_t FreqMSH = Radio_FreqPlan.getFreqMESHT();           // frequency to transmit Meshtastic
     if(msTimeLeft>=100 && FreqMSH && Parameters.TxMSHT && MSH_TxFIFO.Full())
     { Radio_ConfigMESHT();
-      Radio_setFrequency(1e-6*FreqMSH);
+      Radio_setFrequency(FreqMSH);
       MESHT_Packet *MSHpacket = MSH_TxFIFO.getRead();
       if(MSHpacket)
       { // Serial.printf("MESHT_Packet [%d] %5.1fMHz\n", MSHpacket->Len, 1e-6*FreqMSH);
-        bool Busy = Radio.scanChannel()==RADIOLIB_PREAMBLE_DETECTED;
+        bool Busy = Radio.scanChannel()==RADIOLIB_LORA_DETECTED;
         if(!Busy)
         { Radio_TxMESHT(*MSHpacket);
           MSH_TxFIFO.Read(); }
@@ -1460,9 +1744,9 @@ void Radio_Task(void *Parms)
 #ifdef WITH_FANET_SLOT
     uint32_t FreqFNT = Radio_FreqPlan.getFreqFANET();            // frequency to transmit FANET
     if(msTimeLeft>=50 && FreqFNT)
-    { float BW=250.0f; if(Radio_FreqPlan.Plan>1) BW=500.0f;      // for plans 2,3 and 4 bandwidth 500kHz
+    { uint32_t BW=250000; if(Radio_FreqPlan.Plan>1) BW=500000; // [Hz] 250 or 500kHz
       Radio_ConfigFANET(BW);
-      Radio_setFrequency(1e-6*FreqFNT);
+      Radio_setFrequency(FreqFNT);
       Radio_RXEN(1);
       Radio.startReceive();
       for( ; ; )
@@ -1494,7 +1778,7 @@ void Radio_Task(void *Parms)
       uint8_t RxPktLen;
       const uint8_t *RxSYNC;
       int RxSyncLen = Radio_SysSYNC(RxSYNC, RxPktLen, RxSysID);
-      float RxFreq = 1e-6*Radio_FreqPlan.getChanFrequency(RxChannel);
+      uint32_t RxFreq = Radio_FreqPlan.getChanFrequency(RxChannel);
       uint32_t msStart = millis();                                      // [ms] note then slot starts
       Radio.standby();
       Radio_ConfigSysID(RxSysID, RxPktLen, 1, RxSYNC, RxSyncLen);
@@ -1533,10 +1817,10 @@ void Radio_Task(void *Parms)
     FANET_Packet *FNTpacket = FNT_TxFIFO.getRead();              // get the FANET packet to transmit
     uint32_t FreqFNT = Radio_FreqPlan.getFreqFANET();            // frequency to transmit FANET
     if(FNTpacket && FreqFNT && Parameters.TxFNT)
-    { float BW=250.0f; if(Radio_FreqPlan.Plan>1) BW=500.0f;      // for plans 2,3 and 4 bandwidth 500kHz
+    { uint32_t BW=250000; if(Radio_FreqPlan.Plan>1) BW=500000; // [Hz] 250 or 500kHz
       Radio_ConfigFANET(BW);
-      Radio_setFrequency(1e-6*FreqFNT);
-      bool Busy = Radio.scanChannel()==RADIOLIB_PREAMBLE_DETECTED;
+      Radio_setFrequency(FreqFNT);
+      bool Busy = Radio.scanChannel()==RADIOLIB_LORA_DETECTED;
       if(!Busy)
       { Radio_TxFANET(*FNTpacket);
         FNT_TxFIFO.Read(); }
@@ -1544,9 +1828,9 @@ void Radio_Task(void *Parms)
     if(FNTpacket) FNT_TxFIFO.Read();
 #endif
 
-    const OGN_TxPacket<OGN_Packet> *OgnPacket1 = OGN_TxFIFO.getRead();   // 1st OGN packet (possibly NULL)
+    OGN_TxPacket<OGN_Packet> *OgnPacket1 = OGN_TxFIFO.getRead();   // 1st OGN packet (possibly NULL)
     if(OgnPacket1) OGN_TxFIFO.Read();
-    const OGN_TxPacket<OGN_Packet> *OgnPacket2 = OGN_TxFIFO.getRead();   // 2nd OGN packet (possibly NULL)
+    OGN_TxPacket<OGN_Packet> *OgnPacket2 = OGN_TxFIFO.getRead();   // 2nd OGN packet (possibly NULL)
     if(OgnPacket2) { OGN_TxFIFO.Read(); }
     //           else { OgnPacket2=OgnPacket1; }
     if(Random.RX&4) Swap(OgnPacket1, OgnPacket2);
@@ -1609,31 +1893,13 @@ void Radio_Task(void *Parms)
     // Serial.printf("Slot #0: %u:%4d => %3dms\n", TimeRef.UTC, msTime, SlotLen); ///
     PktCount+=Radio_Slot(TxChan, TxPwr, SlotLen, TxPkt, TxProt, TxChan, RxProt, TimeRef);
 
-    uint32_t SysTime = millis();                     //
+    uint32_t SysTime = millis();                     // [ms] timer now
     msTime = TimeRef.getFracTime(SysTime);           // [ms] time since PPS
-    SlotLen = Slot2_End-msTime;
+    SlotLen = Slot2_End-msTime;                      // [ms] time left before end of slot
     bool WANnearRx = 0;
+    bool WANtx = false;
 #ifdef WITH_LORAWAN
-    XorShift64(Random.Word);
-    static uint8_t WAN_RxPacket[LoRaWANnode::MaxPacketSize]; // keep the buffer in step with LoRaWANnode::Packet
-    static uint32_t WAN_RespTick=0;                   // [msec]
-    static uint8_t WAN_RxWindow=0;                    // 0:none, 1:RX1, 2:RX2
-    static uint32_t WAN_LastTxTime = 0;               // [ms]
-    static bool WAN_Retry = false;                    // retry after a busy LoRa channel
-    uint32_t TxAge = SysTime-WAN_LastTxTime;          // [ms]
-    uint32_t TxAgeLimit = 200000;                     // [ms] less frequent TTN position while on the ground
-    if(Flight.inFlight()) TxAgeLimit = AlarmLevel==0 ? 20000:50000; // [ms] more frequent TTN positions while in flight
-    TxAgeLimit += Random.Word%19999;                  // [ms] randomize
-    bool WANtx = 0;
-    bool WAN_SaveNeeded = 0;
-    if((WAN_Retry || TxAge>TxAgeLimit) && WANdev.Enable && Parameters.TxWAN && Radio_FreqPlan.Plan<=1) // decide to transmit in this slot
-    { if(WANdev.State==0 || (WANdev.State==2 && (OgnPacket1 || OgnPacket2))) WANtx=1; }
-    if(WANtx) SlotLen = 1100-msTime;                       // if decision to transmit then stop the time slot a bit earlier
-    else if((WANdev.State==1 || WANdev.State==3) && WAN_RxWindow) // if waiting for a reply
-    { int32_t RespLeft = (int32_t)(WAN_RespTick-(uint32_t)millis()); // and the reply time getting close
-      if(RespLeft>0 && RespLeft<1000)
-      { SlotLen=RespLeft-40;                                // leave time to switch modes and start RX
-        if(SlotLen<100) WANnearRx=1; } }
+    WANtx=Radio_LoRaWANSchedule(SysTime, msTime, SlotLen, WANnearRx, OgnPacket1 || OgnPacket2);
 #endif
 
     OGN_Pkt  = OgnPacket2  ? OgnPacket2->Byte()      : 0;
@@ -1657,7 +1923,8 @@ void Radio_Task(void *Parms)
          else { TxChan=OGN_Chan; TxProt=Radio_SysID_OGN; RxProt=Radio_SysID_OGN_ADSL; }
     }
 
-         if(SlotLen<(WANnearRx ? 20 : 100)) SlotLen=WANnearRx ? 20 : 100;
+         if(SlotLen<(WANnearRx ? 20 : WANtx ? 50 : 100))
+           SlotLen=WANnearRx ? 20 : WANtx ? 50 : 100;
     else if(SlotLen>400) SlotLen=400;
     // Serial.printf("Slot #1: %u:%4d => %3dms\n", TimeRef.UTC, msTime, SlotLen); ///
     PktCount+=Radio_Slot(TxChan, TxPwr, SlotLen, TxPkt, TxProt, TxChan, RxProt, TimeRef);
@@ -1667,140 +1934,11 @@ void Radio_Task(void *Parms)
 #endif
 
 #ifdef WITH_LORAWAN
-    if(WANtx)
-    { XorShift64(Random.Word);                                        // random
-      WANdev.Chan = Random.RX&7;                                      // choose random channel
-      uint8_t CRa=4; if(Flight.inFlight()) CRa=1;                     // set stronger Coding Rate when on the ground
-      Radio_ConfigLoRaWAN(WANdev.Chan, 1, Parameters.TxPower, CRa);   // setup for LoRaWAN on given channel
-      bool Busy = Radio.scanChannel()==RADIOLIB_PREAMBLE_DETECTED;    // LoRa listen-before-talk
-      if(Busy)
-      { WAN_Retry=true; }
-      else
-      { WAN_Retry=false;
-        int RespDelay=0;
-        int TxPktLen=0;
-        uint32_t WAN_TxDone=0;
-        if(WANdev.State==0)                                           // if not joined yet
-        { uint8_t *TxPacket; TxPktLen=WANdev.getJoinRequest(&TxPacket); // produce Join-Request packet
-#ifdef WITH_LORAWAN_DEBUG
-        printf("LoRaWAN join: TX request len=%d t=%lu\n", TxPktLen, (unsigned long)millis());
-#endif
-        WAN_TxDone=Radio_TxLoRaWAN(TxPacket, TxPktLen); WANdev.TxCount++;
-        WAN_LastTxTime = millis();
-#ifdef WITH_LORAWAN_DEBUG
-        printf("LoRaWAN join: TX complete t=%lu\n", (unsigned long)WAN_TxDone);
-#endif
-        WANdev.WriteToNVS();                                         // persist DevNonce before the next possible reboot
-        RespDelay=5000;          // transmit join-request packet
-      } else if(WANdev.State==2)                                      // if joined the network
-      { const uint8_t *PktData=0;                                     // data to be be transmitted
-             if(OgnPacket1) PktData=OgnPacket1->Byte();
-        else if(OgnPacket2) PktData=OgnPacket2->Byte();
-        if(PktData)
-        { OGN1_Packet *OGN = (OGN1_Packet *)PktData; if(!OGN->Header.Encrypted) OGN->Dewhiten();
-          uint8_t *TxPacket;
-          bool Short = !OGN->Header.NonPos && !OGN->Header.Encrypted  // decide if send a short (without header) or long format
-                     && OGN->Header.AddrType==3 && OGN->Header.Address==(uint32_t)(getUniqueAddress()&0x00FFFFFF);
-          if(Short)
-          { TxPktLen=WANdev.getDataPacket(&TxPacket, PktData+4, 16, 1, ((Random.RX>>16)&0xF)==0x8 ); }
-          else
-          { TxPktLen=WANdev.getDataPacket(&TxPacket, PktData, 20, 1, ((Random.RX>>16)&0xF)==0x8 ); }
-          WAN_TxDone=Radio_TxLoRaWAN(TxPacket, TxPktLen);
-          WAN_LastTxTime = millis();
-          WANdev.WriteToNVS();                                       // persist the uplink frame counter
-          RespDelay = WANdev.getRxDelaySeconds()*1000;
-        }
-      }
-      if(RespDelay)
-      { uint32_t Time=WAN_TxDone ? WAN_TxDone : millis();
-        WAN_RespTick=Time+RespDelay;
-        WAN_RxWindow=1;
-#ifdef WITH_LORAWAN_DEBUG
-        printf("LoRaWAN RX1 scheduled txend=%lu due=%lu delay=%d\n",
-               (unsigned long)Time, (unsigned long)WAN_RespTick, RespDelay);
-#endif
-      }
-      }
-    }
-
-    bool WANrx=0;
-    bool WANmissed=0;
-    uint32_t Time=millis();
-    int32_t RespLeft = (int32_t)(WAN_RespTick-Time);
-    if((WANdev.State==1 || WANdev.State==3) && WAN_RxWindow)
-    { if(RespLeft<=80 && RespLeft>=-40) WANrx=1;
-      else if(RespLeft < -100) WANmissed=1; }
-    if(WANrx)
-    { uint8_t SF=7;
-      float BW=125.0f;
-      float Freq=0.0f;
-      if(WAN_RxWindow==1)                                      // RX1 follows the uplink channel and DR offset
-      { if(WANdev.State==1) SF=7;                              // join-accept RX1 uses the join-request data rate
-        else
-        { uint8_t Offset=(WANdev.DLsetting>>4)&0x07;
-          if(Offset>5) Offset=5;
-          SF=12-(5-Offset); } }
-      else
-      { SF=9; Freq=869.525f; }                               // TTN EU_863_870_TTN RX2: DR3/SF9
-      Radio_ConfigLoRaWAN(WANdev.Chan, 0, Parameters.TxPower, 1, SF, BW, Freq);
-      Time=millis();
-      RespLeft=(int32_t)(WAN_RespTick-Time);
-      int32_t msMaxTime=RespLeft+260;
-      if(msMaxTime<220) msMaxTime=220;
-#ifdef WITH_LORAWAN_DEBUG
-      printf("LoRaWAN RX%u open now=%lu due=%lu delta=%ld SF=%u BW=%.0f Freq=%.3f max=%ld\n",
-             WAN_RxWindow, (unsigned long)Time, (unsigned long)WAN_RespTick,
-             (long)RespLeft, SF, BW, Freq>0.0f ? Freq : 867.1f+0.2f*WANdev.Chan,
-             (long)msMaxTime);
-#endif
-      float RSSI=0; float SNR=0; float FreqOfs=0;
-      const uint32_t HeaderDeadline=WAN_RespTick+LoRaWAN_DownlinkLateGraceMs+Radio_LoRaWANHeaderDetectMs(SF, BW);
-      int RxLen=Radio_RxLoRaWAN(WAN_RxPacket, sizeof(WAN_RxPacket), msMaxTime, HeaderDeadline, &RSSI, &SNR, &FreqOfs);
-#ifdef WITH_LORAWAN_DEBUG
-      printf("LoRaWAN RX%u result len=%d now=%lu\n",
-             WAN_RxWindow, RxLen, (unsigned long)millis());
-#endif
-      bool WANaccepted=0;
-      if(RxLen>0)
-      {
-        if(WANdev.State==1)
-        {
-#ifdef WITH_LORAWAN_DEBUG
-          printf("LoRaWAN join: processing RX len=%d t=%lu\n", RxLen, (unsigned long)millis());
-#endif
-          int JoinResult=WANdev.procJoinAccept(WAN_RxPacket, RxLen);
-#ifdef WITH_LORAWAN_DEBUG
-          printf("LoRaWAN join: processing returned %d state=%u t=%lu\n", JoinResult, WANdev.State, (unsigned long)millis());
-#endif
-          WANaccepted=(JoinResult==0);
-        }
-        else if(WANdev.State==3) { WANdev.procRxData(WAN_RxPacket, RxLen); WANaccepted=(WANdev.State==2); }
-        if(WANaccepted)
-        { WANdev.RxCount++;
-          WANdev.RxRSSI=(int8_t)RSSI;
-          WANdev.RxSNR=(int8_t)(SNR*4);
-          WANdev.LastRx=TimeSync_Time(); } }
-      if(WANaccepted)
-      { WAN_RxWindow=0;
-        WANdev.RxSilent=0;
-        WAN_SaveNeeded=1; }
-      else if(WAN_RxWindow==1)                                 // no valid RX1: try RX2 one second later
-      { WAN_RxWindow=2;
-        WAN_RespTick+=1000; }
-      else WANmissed=1;                                         // no valid response in either window
-    }
-    if(WANmissed && WAN_RxWindow==1)                            // if RX1 could not be used, still honor RX2
-    { WANmissed=0;
-      WAN_RxWindow=2;
-      WAN_RespTick+=1000; }
-    if(WANmissed)
-    { WAN_RxWindow=0;
-      WANdev.State--;                                          // return to joined or unjoined state for next uplink
-      if(WANdev.State==2 && WANdev.TxConfirm)                  // only count a missed confirmed data probe, not join attempts or unconfirmed uplinks
-      { WANdev.RxSilent++;
-        if(WANdev.RxSilent>=60) WANdev.Disconnect(); } }
-    if(WANmissed) WAN_SaveNeeded=1;
-    if(WAN_SaveNeeded) WANdev.WriteToNVS();                  // store changed WAN RX state in flash
+    OGN1_Packet *OGN=0;
+    if(OgnPacket1) OGN=&(OgnPacket1->Packet);
+    if(!OGN && OgnPacket2) OGN=&(OgnPacket2->Packet);
+    if(OGN && !OGN->Header.Encrypted) OGN->Dewhiten();
+    Radio_LoRaWANService(WANtx, OGN);
 #endif
 
     Radio_PktRate += Radio_PktUpdate*(PktCount-Radio_PktRate);
@@ -1822,6 +1960,9 @@ void Radio_Task(void *Parms)
              // FNT_TxFIFO.isCorrupt()?'!':'_', FNT_RxFIFO.isCorrupt()?'!':'_',
              // OGN_TxFIFO.isCorrupt()?'!':'_', ADSL_TxFIFO.isCorrupt()?'!':'_',
              // FSK_RxFIFO.isCorrupt()?'!':'_', PAW_TxFIFO.isCorrupt()?'!':'_');
+#ifdef RADIO_SWITCH_DEBUG
+    Serial.printf("Live:%u Dead:%u [ms] Packets:%u\n", Radio_msLiveTime, Radio_msDeadTime, PktCountSum);
+#endif
     PktCountSum=0; Radio_msLiveTime=0; Radio_msDeadTime=0;
 #ifdef CONS_OUTPUT
     if(Parameters.Verbose>0 && CONS_UART_isConnected() && xSemaphoreTake(CONS_Mutex, 30))

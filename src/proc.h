@@ -4,7 +4,7 @@
 extern uint8_t AlarmThresh;
 #endif
 
-extern uint8_t AlarmLevel;             // current alarm level, from Lookout, 0=no alarm
+extern uint8_t LookOut_AlarmLevel;     // current alarm level, from Lookout, 0=no alarm
 
 #ifdef WITH_LOOKOUT                   // traffic awareness and warnings
 #include "lookout.h"
