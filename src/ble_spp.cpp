@@ -215,7 +215,12 @@ static bool BLE_SPP_Send(void)
     Packet[Idx] = (uint8_t)(*Byte); }
 
   pCharacteristic->setValue(Packet, OutLen);               // send a chunk of the NMEA byte stream
-  bool OK=pCharacteristic->notify();
+  bool OK=true;
+#ifdef WITH_NIMBLE
+  OK=pCharacteristic->notify();
+#else
+  pCharacteristic->notify();
+#endif
   if(!OK) return false;
   BLE_SPP_TxOffset += OutLen;
   if(BLE_SPP_TxOffset>=Len)
