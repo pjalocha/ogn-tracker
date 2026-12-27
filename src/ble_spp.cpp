@@ -70,15 +70,16 @@ class MyServerCallbacks: public BLEServerCallbacks
 #endif
 
 FIFO<char, 2048> BLE_SPP_RxFIFO;
-FIFO<char, 2048> BLE_SPP_TxFIFO;
+FIFO<char, 8192> BLE_SPP_TxFIFO;
 
 static char    BLE_SPP_Line[BLE_SPP_MAX_LINE];
 static uint8_t BLE_SPP_LineLen = 0;
 static bool    BLE_SPP_LineOvf = false;
+static uint8_t BLE_SPP_TxOffset = 0;
 
 #ifdef WITH_NIMBLE
 class MyCallbacks: public NimBLECharacteristicCallbacks
-{ void onWrite(NimBLECharacteristic *pCharacteristic)
+{ void onWrite(NimBLECharacteristic *pCharacteristic, NimBLEConnInfo &) override
   { std::string value = pCharacteristic->getValue();
     if(value.length()<=0) return;
     for (int Idx=0; Idx<value.length(); Idx++)
@@ -101,7 +102,7 @@ void BLE_SPP_Start(const char *DevName)
 { esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
   NimBLEDevice::init(DevName);
   NimBLEDevice::setMTU(247);              // or 517
-  NimBLEDevice::setPower(0);              // [dBm]
+  NimBLEDevice::setPower(10);              // [dBm]
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);  // simplest pairing
   NimBLEDevice::setSecurityAuth(false, false, false);         // no mandatory pairing/auth for app compatibility
   pServer = NimBLEDevice::createServer();
@@ -183,54 +184,43 @@ void BLE_SPP_Write(char Byte)
 
 static bool BLE_SPP_Send(void)
 { if(!BLE_SPP_isConnected)
-  { BLE_SPP_TxFIFO.Clear(); return false; }
+  { BLE_SPP_TxFIFO.Clear(); BLE_SPP_TxOffset=0; return false; }
 
   unsigned Payload = BLE_SPP_MTU>3 ? BLE_SPP_MTU-3 : BLE_SPP_DEFAULT_MTU-3;
   if(Payload>BLE_SPP_MAX_PAYLOAD) Payload=BLE_SPP_MAX_PAYLOAD;
+  if(Payload==0) return false;
 
   uint8_t Packet[BLE_SPP_MAX_PAYLOAD];
-  unsigned OutLen=0;
-  unsigned FlushLen=0;
+  unsigned Full = BLE_SPP_TxFIFO.Full();
+  if(Full<2) return false;
 
-  for( ; ; )
-  { unsigned Full = BLE_SPP_TxFIFO.Full();
-    if(Full<FlushLen+2) break;
+  char *LenPtr = BLE_SPP_TxFIFO.getRead(0);
+  if(LenPtr==0) return false;
+  uint8_t Len = (uint8_t)(*LenPtr);
+  if(Len==0 || Full<Len+2) return false;                   // frame is still being written
 
-    char *LenPtr = BLE_SPP_TxFIFO.getRead(FlushLen);
-    if(LenPtr==0) break;
-    uint8_t Len = (uint8_t)(*LenPtr);
-    if(Len==0) break;                                      // frame is still being written
-    if(Full<FlushLen+Len+2) break;
+  char *Term = BLE_SPP_TxFIFO.getRead(Len+1);
+  if(Term==0) return false;
+  if(*Term!=0)
+  { BLE_SPP_TxFIFO.Read();                               // lost sync: discard one byte and retry
+    BLE_SPP_TxOffset=0;
+    return true; }
 
-    char *Term = BLE_SPP_TxFIFO.getRead(FlushLen+Len+1);
-    if(Term==0) break;
-    if(*Term!=0)
-    { if(OutLen) break;
-      BLE_SPP_TxFIFO.Read();                               // lost sync: discard one byte and retry
-      return true; }
+  if(BLE_SPP_TxOffset>=Len) BLE_SPP_TxOffset=0;
+  unsigned OutLen=Len-BLE_SPP_TxOffset;
+  if(OutLen>Payload) OutLen=Payload;
+  for(unsigned Idx=0; Idx<OutLen; Idx++)
+  { char *Byte = BLE_SPP_TxFIFO.getRead(1+BLE_SPP_TxOffset+Idx);
+    if(Byte==0) return false;
+    Packet[Idx] = (uint8_t)(*Byte); }
 
-    if(Len>Payload)
-    { if(BLE_SPP_MTU<64) break;                            // wait for MTU negotiation
-      if(OutLen) break;
-      BLE_SPP_TxFIFO.flushReadBlock(Len+2);                // impossible to send as one BLE packet
-      return true; }
-
-    if(OutLen && OutLen+Len>Payload) break;
-
-    for(uint8_t Idx=0; Idx<Len; Idx++)
-    { char *Byte = BLE_SPP_TxFIFO.getRead(FlushLen+1+Idx);
-      if(Byte==0) break;
-      Packet[OutLen++] = (uint8_t)(*Byte); }
-    FlushLen += Len+2;
-
-    if(OutLen>=Payload) break; }
-
-  if(OutLen==0) return false;
-
-  bool OK=1;
-  pCharacteristic->setValue(Packet, OutLen);               // send complete NMEA line(s)
-  pCharacteristic->notify();
-  if(OK) BLE_SPP_TxFIFO.flushReadBlock(FlushLen);
+  pCharacteristic->setValue(Packet, OutLen);               // send a chunk of the NMEA byte stream
+  bool OK=pCharacteristic->notify();
+  if(!OK) return false;
+  BLE_SPP_TxOffset += OutLen;
+  if(BLE_SPP_TxOffset>=Len)
+  { BLE_SPP_TxFIFO.flushReadBlock(Len+2);
+    BLE_SPP_TxOffset=0; }
   return OK; }
 
 void BLE_SPP_Check(void)

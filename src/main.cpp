@@ -1323,13 +1323,9 @@ int BLE_UART_Free(void)
 #endif
 
 int  CONS_UART_Read (uint8_t &Byte)
-{ char Char;
-  int Ret=Serial.read(); if(Ret>=0) { Byte=Ret; return 1; }
+{ int Ret=Serial.read(); if(Ret>=0) { Byte=Ret; return 1; }
 #ifdef WITH_BT4_SPP
   Ret=BT_SPP_Read(Byte); if(Ret>0) { return 1; }
-#endif
-#ifdef WITH_BLE_SPP
-  Ret=BLE_SPP_RxFIFO.Read(Char); if(Ret>0) { Byte=Char; return 1; }
 #endif
 #ifdef WITH_BT_SPP
   Ret=BTserial.read(); if(Ret>=0) { Byte=Ret; return 1; }
@@ -2041,25 +2037,59 @@ static void PrintParameters(void)                              // print paramete
   Format_String(CONS_UART_Write, Line);
   xSemaphoreGive(CONS_Mutex); }                                // give back UART1 to other tasks
 
-static void PrintPOGNS(void)                                   // print parameters in the $POGNS form
-{ if(!xSemaphoreTake(CONS_Mutex, 100)) return;
-  Parameters.WritePOGNS(Line);
-  Format_String(CONS_UART_Write, Line);
+static void WritePOGNS(void (*Write)(char))
+{ Parameters.WritePOGNS(Line);
+  Format_String(Write, Line);
   Parameters.WritePOGNS_Pilot(Line);
-  Format_String(CONS_UART_Write, Line);
+  Format_String(Write, Line);
   Parameters.WritePOGNS_Acft(Line);
-  Format_String(CONS_UART_Write, Line);
+  Format_String(Write, Line);
   Parameters.WritePOGNS_Comp(Line);
-  Format_String(CONS_UART_Write, Line);
+  Format_String(Write, Line);
 #ifdef WITH_AP
   Parameters.WritePOGNS_AP(Line);
-  Format_String(CONS_UART_Write, Line);
+  Format_String(Write, Line);
 #endif
 #ifdef WITH_STRATUX
   Parameters.WritePOGNS_Stratux(Line);
-  Format_String(CONS_UART_Write, Line);
+  Format_String(Write, Line);
 #endif
+}
+
+static void PrintPOGNS(void)                                   // print parameters in the $POGNS form
+{ if(!xSemaphoreTake(CONS_Mutex, 100)) return;
+  WritePOGNS(CONS_UART_Write);
   xSemaphoreGive(CONS_Mutex); }
+
+#ifdef WITH_BLE_SPP
+static NMEA_RxMsg BLE_NMEA;
+
+static void BLE_PrintPOGNS(void)
+{ if(!xSemaphoreTake(BLE_Mutex, 100)) return;
+  WritePOGNS(BLE_UART_Write);
+  xSemaphoreGive(BLE_Mutex); }
+
+static int ProcessBLEinput(void)
+{ int Count=0;
+  for( ; ; )
+  { char Byte;
+    int Err=BLE_SPP_RxFIFO.Read(Byte);
+    if(Err<=0) break;
+    Count++;
+    BLE_NMEA.ProcessByte(Byte);
+    if(!BLE_NMEA.isComplete()) continue;
+#ifdef WITH_CONFIG
+    if(BLE_NMEA.isPOGNS() && ((!BLE_NMEA.hasCheck()) || BLE_NMEA.isChecked()))
+    { if(BLE_NMEA.Parms==0) BLE_PrintPOGNS();
+      else
+      { Parameters.ReadPOGNS(BLE_NMEA);
+        Parameters.WriteToNVS(); }
+    }
+#endif
+    BLE_NMEA.Clear();
+  }
+  return Count; }
+#endif
 
 #ifdef WITH_CONFIG
 static void ReadParameters(void)  // read parameters requested by the user in the NMEA sent.
@@ -2401,6 +2431,9 @@ void loop()
   BLE_SPP_Check();                 // handle Bluetooth
 #endif
   while(ProcessInput()>0);         // handle console input
+#ifdef WITH_BLE_SPP
+  while(ProcessBLEinput()>0);      // handle application input over BLE
+#endif
   static GPS_Position *PrevGPS=0;
   GPS_Position *GPS = GPS_getPosition();
   if(GPS==0) { GPS = GPS_Pos+GPS_PosIdx; }
