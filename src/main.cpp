@@ -1605,6 +1605,7 @@ Parameters.ReadFromFile("/spiffs/WIFI.CFG");
 #ifdef I2C_PinSCL
   Wire.begin(I2C_PinSDA, I2C_PinSCL, (uint32_t)400000); // (SDA, SCL, Frequency) I2C on the correct pins
   Wire.setTimeOut(10);                                  // [ms]
+  I2C_Scan(Wire, "I2C bus before power-controller init:");
 #endif
 
 #ifdef WITH_THINKNODE_M5
@@ -1676,7 +1677,14 @@ Parameters.ReadFromFile("/spiffs/WIFI.CFG");
     if(PMU->init())
     { HardwareStatus.AXP210=1; Serial.println("Power/charge chip AXP2101 detected"); }
     else
-    { delete PMU; PMU=0; Serial.println("Power/charge chip AXP2101 NOT detected"); }
+    { delete PMU; PMU=0; Serial.println("Power/charge chip AXP2101 NOT detected");
+#ifdef I2C_PinSCL
+      // XPowersLib may end the shared Wire bus when a probe fails. Restore it
+      // before trying the AXP192 fallback or initializing the OLED/GPS.
+      Wire.begin(I2C_PinSDA, I2C_PinSCL, (uint32_t)400000);
+      Wire.setTimeOut(10);
+#endif
+    }
   }
   if(PMU==0)
   {
@@ -1688,7 +1696,12 @@ Parameters.ReadFromFile("/spiffs/WIFI.CFG");
     if(PMU->init())
     { HardwareStatus.AXP192=1; Serial.println("Power/charge chip AXP192 detected"); }
     else
-    { delete PMU; PMU=0; Serial.println("Power/charge chip AXP192 NOT detected"); }
+    { delete PMU; PMU=0; Serial.println("Power/charge chip AXP192 NOT detected");
+#ifdef I2C_PinSCL
+      Wire.begin(I2C_PinSDA, I2C_PinSCL, (uint32_t)400000);
+      Wire.setTimeOut(10);
+#endif
+    }
   }
   if(HardwareStatus.AXP210)
   { PMU->enableSystemVoltageMeasure();
@@ -1823,10 +1836,6 @@ Parameters.ReadFromFile("/spiffs/WIFI.CFG");
 #endif  // WITH_SLEEP
   TFT_BL(128);
 #endif  // WITH_ST7735 || WITH_ST7789 || WITH_ILI9341
-
-#ifdef I2C_PinSCL
-  I2C_Scan(Wire, "I2C bus:");
-#endif
 
 #ifndef WITH_ESP32C3   //  Crash-dump has different API for ESP32-C3
   char Info[512];
