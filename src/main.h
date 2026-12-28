@@ -90,6 +90,10 @@ esp_err_t ReadFromNVS(void *Blob, size_t BlobSize, const char *Name, const char 
 #include "t-beam-s3-pins.h"
 #endif
 
+#ifdef WITH_TBEAM1W
+#include "t-beam-1w-pins.h"
+#endif
+
 #ifdef WITH_IGC_TRACKER
 #include "igc-tracker-pins.h"
 #endif

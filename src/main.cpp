@@ -1708,7 +1708,7 @@ Parameters.ReadFromFile("/spiffs/WIFI.CFG");
     PMU->setPowerChannelVoltage(XPOWERS_ALDO3, 3300);
     PMU->enablePowerOutput(XPOWERS_ALDO3);
 #endif
-#ifdef WITH_TBEAMS3
+#if defined(WITH_TBEAMS3) || defined(WITH_TBEAM1W)
     // GNSS RTC PowerVDD 3300mV
     PMU->setPowerChannelVoltage(XPOWERS_VBACKUP, 3300);
     PMU->enablePowerOutput(XPOWERS_VBACKUP);
@@ -1731,7 +1731,7 @@ Parameters.ReadFromFile("/spiffs/WIFI.CFG");
     PMU->setPowerChannelVoltage(XPOWERS_BLDO1, 3300);
     PMU->enablePowerOutput(XPOWERS_BLDO1);
 #endif
-#endif //WITH_TBEAMS3
+#endif // WITH_TBEAMS3 || WITH_TBEAM1W
     // set charging LED flashing
     PMU->setChargingLedMode(XPOWERS_CHG_LED_BLINK_1HZ);
 #ifdef WITH_POWERON_MEMORY

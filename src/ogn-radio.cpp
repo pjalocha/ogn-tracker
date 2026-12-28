@@ -1643,6 +1643,12 @@ void Radio_Task(void *Parms)
   Radio_ChipTemperature = Radio.getTempRaw()+Parameters.RFchipTempCorr;
 #endif
 #ifdef WITH_SX1262
+#ifdef Radio_PinLDOEN
+  // The T-Beam 1W gates power to the SX1262 and PA through this pin.
+  pinMode(Radio_PinLDOEN, OUTPUT);
+  digitalWrite(Radio_PinLDOEN, HIGH);
+  delay(10);
+#endif
 #if RADIOLIB_VERSION_MAJOR >= 8
   Radio.tcxoVoltage=Radio_TCXOVoltageEnum();
   Radio.useRegulatorLDO=false;
@@ -1669,7 +1675,8 @@ void Radio_Task(void *Parms)
 #ifdef Radio_PinRXEN                  // Wio-Tracker needs to control TX/RX switch explicitely
   pinMode(Radio_PinRXEN, OUTPUT);
   Radio_RXEN(1);
-#else
+#endif
+#if !defined(Radio_PinRXEN) || defined(Radio_DIO2_RF_SWITCH)
   Radio.setDio2AsRfSwitch();          // this is for "normal" modules, not sure if this should be set for Wio-Tracker ?
 #endif
   Radio_SetRxBoostedGainMode();
